@@ -3,16 +3,16 @@
  * Pouvoir d'Achat - Data Update Script
  *
  * Fetches the latest SMIC rates, product prices, and CPI inflation data
- * from INSEE, then regenerates client/src/lib/data.ts with updated values.
+ * from INSEE, then updates salary-rates.ts, macroeconomics.ts and products.ts.
  *
  * Usage:
  *   node scripts/update-data.mjs              # dry-run (prints what would change)
- *   node scripts/update-data.mjs --write      # write updated data.ts
+ *   node scripts/update-data.mjs --write      # write updated data files
  *
  * Data sources (all from INSEE SDMX API - no auth required):
  *   - SMIC monthly net:   idbank 000879878
- *   - Product prices:     IPC indices + "Prix moyens annuels" series
- *   - CPI inflation:      IPC ensemble (base 100 = 2015), idbank 001759970
+ *   - Product prices:     IPC/IRL + "Prix moyens annuels" series
+ *   - CPI inflation:      IPC ensemble (base 100 = 2025), idbank 011814640
  *
  * The script is intentionally conservative:
  *   - It only ADDS new years, never modifies historical data
@@ -23,6 +23,9 @@
 import { readFileSync, writeFileSync } from "fs";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
+import {
+  officialAnnualValues, projectNewPrices,
+} from "./insee-ipc.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // After the data split, salary/macro data lives in these files:
@@ -43,11 +46,12 @@ const SMIC_IDBANK = "000879878";
 const SMIC_MONTHLY_HOURS = 151.67;
 
 /**
- * CPI inflation - IPC ensemble, base 100 = 2015, idbank 001759970
- * We compute annual averages, then year-over-year % change.
- * Source: https://www.insee.fr/fr/statistiques/serie/001759970
+ * CPI inflation - IPC ensemble, base 100 = 2025, idbank 011814640
+ * INSEE publishes the annual change in the average CPI directly (percent).
+ * Source: https://www.insee.fr/fr/statistiques/serie/011814640
+ * Monthly base-2025 counterpart: https://www.insee.fr/fr/statistiques/serie/011814630
  */
-const CPI_IDBANK = "001759970";
+const CPI_IDBANK = "011814640";
 
 /**
  * Mean salary net annual EQTP (all workers) - INSEE DADS, idbank 010752366
@@ -72,49 +76,26 @@ const HOURS_PER_YEAR = 1820; // Standard full-time equivalent hours
  * idbanks from: https://www.insee.fr/fr/statistiques/series/103157792
  */
 const DIRECT_PRICE_MAP = {
+  // INSEE publishes €/kg for metropolitan France; this item is one 250 g baguette.
+  baguette: { idbank: "000442615", multiplier: 0.25, minYear: 2026 },
   tomates: { idbank: "000641464" },
   oranges: { idbank: "000641386" },
   pommes: { idbank: "000641388" },
 };
 
-/**
- * METHOD B: Products using IPC (Consumer Price Index) with anchor price calibration.
- * IPC tracks category-level price evolution (base 100 = 2015).
- * We convert to estimated prices: anchorPrice × (currentIndex / anchorIndex)
- *
- * IMPORTANT: These are ESTIMATES. The PR reviewer should check values are plausible.
- * Validation bounds below will reject outliers automatically.
- * To find idbanks: https://www.insee.fr/fr/statistiques/series/102342213
- *
- * Products NOT here (intentionally manual-only):
- *   - loyer_paris: uses OLAP annual reports (Tableau 10/12), not IPC
- *   - gaz: uses SDES official annual reports, not CRE spot/IPC
- *   - metro, cigarettes, etc.: see MANUAL_SOURCES at end of script
- */
-const INDEX_PRICE_MAP = {
-  // NOTE: loyer_national uses IRL (see IRL_RENT_MAP below), not IPC
-  //
-  // Anchor prices were verified in April 2026 against INSEE, FranceAgriMer,
-  // Ordre Spontané, and other primary sources. Key corrections:
-  //   - sucre: was 1.2 → 0.90 (sugar was very stable pre-2022; original was too high)
-  //   - pates: was 1.3 → 1.3 (OK - post-2010 values were already correct)
-  //   - vin: was 2.3 → 1.5 (harmonized to vin de table 75cl, not regional appellation)
-  //   - huile: was 1.4 → 1.4 (OK for 2015)
-  baguette: { idbank: "001762397", anchorYear: 2015, anchorPrice: 0.86 },
-  essence: { idbank: "001762471", anchorYear: 2015, anchorPrice: 1.3 },
-  lait: { idbank: "001762395", anchorYear: 2015, anchorPrice: 0.87 },
-  boeuf: { idbank: "001762385", anchorYear: 2015, anchorPrice: 19.5 },
-  oeufs: { idbank: "001762393", anchorYear: 2015, anchorPrice: 2.2 },
-  beurre: { idbank: "001762389", anchorYear: 2015, anchorPrice: 1.7 },
-  poulet: { idbank: "001762387", anchorYear: 2015, anchorPrice: 7.0 },
-  pommes_de_terre: { idbank: "001762399", anchorYear: 2015, anchorPrice: 1.2 },
-  sucre: { idbank: "001762405", anchorYear: 2015, anchorPrice: 0.9 },
-  pates: { idbank: "001762403", anchorYear: 2015, anchorPrice: 1.3 },
-  huile: { idbank: "001762411", anchorYear: 2015, anchorPrice: 1.4 },
-  camembert: { idbank: "001762391", anchorYear: 2015, anchorPrice: 1.9 },
-  vin: { idbank: "001762413", anchorYear: 2015, anchorPrice: 1.5 },
-  yaourt: { idbank: "001762415", anchorYear: 2015, anchorPrice: 0.8 },
+// METHOD B: reviewed base-2025 annual CPI category proxies, not observed prices.
+const ANNUAL_IPC_PRICE_MAP = {
+  oeufs: { idbank: "011814922", category: "Œufs" },
+  pommes_de_terre: { idbank: "011815078", category: "Pommes de terre fraîches ou de conservation" },
+  sucre: { idbank: "011815122", category: "Sucre de canne ou de betterave" },
 };
+
+// The old IDs were for unrelated HICP categories such as personal care and
+// social protection. Unreviewed replacements stay manual; never change history.
+const PRODUCTS_REQUIRING_SOURCE_REVIEW = [
+  "essence", "lait", "boeuf", "beurre", "poulet",
+  "pates", "huile", "camembert", "vin", "yaourt",
+];
 
 /**
  * METHOD C: Products using INSEE IRL (Indice de Référence des Loyers) index.
@@ -200,46 +181,13 @@ async function fetchSmicRates(startYear = 2015) {
 }
 
 /**
- * Fetch CPI (IPC ensemble) and compute annual inflation rates (% YoY).
+ * Fetch official annual CPI inflation rates (% YoY).
  */
 async function fetchInflationRates(startYear = 2015) {
   console.log(`  Fetching CPI inflation (${CPI_IDBANK})...`);
   try {
-    const xml = await fetchInseeXml(CPI_IDBANK, startYear - 1); // need prior year for YoY
-    const obsRegex = /TIME_PERIOD="(\d{4}(?:-\d{2})?)"\s+OBS_VALUE="([^"]+)"/g;
-    const monthly = {};
-    let match;
-    while ((match = obsRegex.exec(xml)) !== null) {
-      const year = parseInt(match[1].slice(0, 4));
-      const val = parseFloat(match[2]);
-      if (!isNaN(val)) {
-        if (!monthly[year]) monthly[year] = [];
-        monthly[year].push(val);
-      }
-    }
-
-    // Compute annual averages, then YoY % change
-    const annualAvg = {};
-    for (const [year, vals] of Object.entries(monthly)) {
-      if (vals.length >= 6) {
-        annualAvg[parseInt(year)] =
-          vals.reduce((a, b) => a + b, 0) / vals.length;
-      }
-    }
-
-    const rates = {};
-    const years = Object.keys(annualAvg)
-      .map(Number)
-      .sort((a, b) => a - b);
-    for (let i = 1; i < years.length; i++) {
-      const yr = years[i];
-      const prevAvg = annualAvg[years[i - 1]];
-      const curAvg = annualAvg[yr];
-      if (prevAvg && curAvg && yr >= startYear) {
-        rates[yr] = +((curAvg / prevAvg - 1) * 100).toFixed(1);
-      }
-    }
-    return rates;
+    const xml = await fetchInseeXml(CPI_IDBANK, startYear);
+    return officialAnnualValues(xml);
   } catch (err) {
     console.warn(`  ⚠ Failed to fetch CPI inflation: ${err.message}`);
     return null;
@@ -249,20 +197,15 @@ async function fetchInflationRates(startYear = 2015) {
 /**
  * Fetch direct annual prices from INSEE "Prix moyens annuels" series.
  */
-async function fetchDirectPrices(idbank, startYear = 2015) {
+async function fetchDirectPrices(idbank, startYear = 2015, multiplier = 1) {
   console.log(`  Fetching INSEE ${idbank} (direct prices)...`);
   try {
     const xml = await fetchInseeXml(idbank, startYear);
-    const obsRegex = /TIME_PERIOD="(\d{4})"\s+OBS_VALUE="([^"]+)"/g;
-    const prices = {};
-    let match;
-    while ((match = obsRegex.exec(xml)) !== null) {
-      const year = parseInt(match[1]);
-      const val = parseFloat(match[2]);
-      if (!isNaN(val) && year >= startYear) {
-        prices[year] = +val.toFixed(2);
-      }
-    }
+    const prices = Object.fromEntries(
+      Object.entries(officialAnnualValues(xml, { positiveOnly: true }))
+        .filter(([year]) => Number(year) >= startYear)
+        .map(([year, price]) => [year, +(price * multiplier).toFixed(2)]),
+    );
     return Object.keys(prices).length > 0 ? prices : null;
   } catch (err) {
     console.warn(`  ⚠ Failed to fetch ${idbank}: ${err.message}`);
@@ -560,7 +503,7 @@ async function main() {
   }
 
   // 3. Update CPI inflation rates
-  console.log("\nStep 2: CPI inflation (INSEE 001759970)");
+  console.log(`\nStep 2: CPI inflation (INSEE ${CPI_IDBANK}, base 2025)`);
   const existingInflation = extractInflationRates(macroContent);
   const maxInflationYear =
     Object.keys(existingInflation).length > 0
@@ -612,7 +555,7 @@ async function main() {
       continue;
     }
 
-    const newPrices = await fetchDirectPrices(config.idbank);
+    const newPrices = await fetchDirectPrices(config.idbank, config.minYear, config.multiplier);
     if (!newPrices) {
       console.log(`  No new data from INSEE.`);
       continue;
@@ -649,75 +592,24 @@ async function main() {
     }
   }
 
-  // 4. Update product prices - Method B (IPC index estimates)
-  console.log("\n\nStep 3b: IPC index-based estimates");
-  console.log(
-    "  ℹ These are estimates from category indices - review before merging.\n",
-  );
-
-  for (const [productId, config] of Object.entries(INDEX_PRICE_MAP)) {
-    console.log(`\n  [${productId}] - IPC estimate`);
-
-    const existingPrices = extractPrices(productsContent, productId);
-    if (!existingPrices) {
-      console.warn(
-        `  ⚠ Could not find product "${productId}" in products.ts - skipping`,
-      );
-      continue;
-    }
-
-    const maxYear = Math.max(...Object.keys(existingPrices).map(Number));
-    console.log(`  Current data: up to ${maxYear}`);
-
-    if (maxYear >= currentYear) {
-      console.log(`  Already up to date.`);
-      continue;
-    }
-
-    const indexData = await fetchInseeAnnualIndex(
-      config.idbank,
-      config.anchorYear,
-    );
-    if (!indexData) {
-      console.log(`  No new data from INSEE.`);
-      continue;
-    }
-
-    const estimatedPrices = indexToPrice(
-      indexData,
-      config.anchorYear,
-      config.anchorPrice,
-    );
-    let updated = false;
-
-    for (const [year, price] of Object.entries(estimatedPrices)) {
-      if (year > maxYear && year <= currentYear) {
-        // Validation: reject if price deviates more than 80% from anchor or previous year
-        const prevYearPrice = existingPrices[year - 1];
-        const ratio = prevYearPrice
-          ? price / prevYearPrice
-          : price / config.anchorPrice;
-        if (ratio < 0.5 || ratio > 2.0) {
-          console.warn(
-            `  ⚠ ${productId} ${year}: ${price}€ is ${((ratio - 1) * 100).toFixed(0)}% vs previous - skipped (likely IPC data issue)`,
-          );
-          continue;
-        }
-        existingPrices[year] = price;
-        changes.push(`${productId}: added ${year} → ${price} € (IPC estimate)`);
-        updated = true;
+  // 4. Estimate new prices using the same official index for both years.
+  console.log("\nStep 3b: Product estimates from annual CPI indices (base 2025)");
+  for (const [productId, { idbank, category }] of Object.entries(ANNUAL_IPC_PRICE_MAP)) {
+    const existing = extractPrices(productsContent, productId);
+    if (!existing) continue;
+    const anchorYear = Math.max(...Object.keys(existing).map(Number));
+    if (!Number.isFinite(anchorYear) || anchorYear >= currentYear) continue;
+    try {
+      const index = officialAnnualValues(await fetchInseeXml(idbank, anchorYear), { positiveOnly: true });
+      const estimates = projectNewPrices(index, existing, currentYear);
+      for (const [year, price] of Object.entries(estimates)) {
+        changes.push(`${productId}: added ${year} → ${price} € (IPC estimate: ${category}, ${idbank}, ${anchorYear} anchor)`);
       }
-    }
-
-    if (updated) {
-      productsContent = replacePrices(
-        productsContent,
-        productId,
-        existingPrices,
-      );
-      console.log(`  ✓ Updated.`);
-    } else {
-      console.log(`  No new years available.`);
+      if (Object.keys(estimates).length) {
+        productsContent = replacePrices(productsContent, productId, { ...existing, ...estimates });
+      }
+    } catch (err) {
+      console.warn(`  ⚠ Failed to fetch ${productId} CPI (${idbank}): ${err.message}`);
     }
   }
 
@@ -809,6 +701,9 @@ async function main() {
 
   // 6. Manual products checklist
   const MANUAL_SOURCES = {
+    ...Object.fromEntries(PRODUCTS_REQUIRING_SOURCE_REVIEW.map((id) => [
+      id, "Retired HICP series did not track this product; verify a retail source or appropriate CPI proxy",
+    ])),
     cigarettes: "DGDDI / Tabac Info Service",
     cinema: "CNC Bilan annuel (recette moyenne par entrée)",
     medecin: "Assurance Maladie / CNAM (tarif conventionnel secteur 1)",
@@ -843,7 +738,7 @@ async function main() {
   ].map((m) => m[2]);
   const autoIds = new Set([
     ...Object.keys(DIRECT_PRICE_MAP),
-    ...Object.keys(INDEX_PRICE_MAP),
+    ...Object.keys(ANNUAL_IPC_PRICE_MAP),
     ...Object.keys(IRL_RENT_MAP),
   ]);
   const manualProducts = allProductIds.filter((id) => !autoIds.has(id));
