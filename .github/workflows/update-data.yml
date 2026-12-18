@@ -27,6 +27,7 @@ jobs:
 
       - name: Run data update script
         id: update
+        shell: bash
         run: |
           # Run in write mode - the script only adds new years, never modifies existing data
           node scripts/update-data.mjs --write 2>&1 | tee /tmp/update-log.txt
@@ -38,8 +39,11 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_ENV"
 
-          # Check if data.ts actually changed
-          if git diff --quiet client/src/lib/data.ts; then
+          # Check the files written by scripts/update-data.mjs.
+          if git diff --quiet -- \
+            client/src/lib/salary-rates.ts \
+            client/src/lib/macroeconomics.ts \
+            client/src/lib/products.ts; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "No data changes detected."
           else
@@ -77,7 +81,7 @@ jobs:
 
             ## Pre-merge checklist
 
-            - [ ] Values in `client/src/lib/data.ts` look reasonable (no order-of-magnitude errors)
+            - [ ] Values in the changed data files look reasonable (no order-of-magnitude errors)
             - [ ] Manual products above have been reviewed (or deferred with a comment)
             - [ ] `npm run check` passes (TypeScript)
             - [ ] `npm run build` succeeds locally
